@@ -18,6 +18,15 @@ import (
 // ErrProxyClosed will be returned upon proxy close.
 var ErrProxyClosed = errors.New("tcpee: proxy closed")
 
+// DefaultProbeInterval is the interval between dial attempts to a destination
+// that was unreachable, used when TCPProxy.ProbeInterval is unset.
+const DefaultProbeInterval = time.Minute
+
+// defaultDialTimeout bounds dial attempts used when DialTimeout is unset, so
+// an unreachable destination is reported promptly rather than after the OS
+// SYN retry timeout.
+const defaultDialTimeout = 10 * time.Second
+
 type TCPProxy struct {
 	// Name is the name of this proxy server, used when
 	// logging via the supplied logger
@@ -32,6 +41,11 @@ type TCPProxy struct {
 	// DialTimeout is the maximum time a dial will wait for a
 	// connection to complete
 	DialTimeout time.Duration
+
+	// ProbeInterval is the interval between dial attempts while a
+	// destination is unreachable. Probing stops once the destination is
+	// reachable. If zero, DefaultProbeInterval is used.
+	ProbeInterval time.Duration
 
 	// ClientTimeout is the maximum time a client conn may idle before
 	// being forcibly closed. Note that longer timeout periods
@@ -80,13 +94,19 @@ func (proxy *TCPProxy) init() {
 			proxy.Name = "proxy"
 		}
 
-		// Setup the listener cfg and dialer
+		// Setup the listener cfg and dialer. A zero DialTimeout would
+		// leave dials to wait on the OS SYN retry timeout (~2 min), so
+		// bound them by default.
+		dialTimeout := proxy.DialTimeout
+		if dialTimeout < 1 {
+			dialTimeout = defaultDialTimeout
+		}
 		proxy.lnCfg = net.ListenConfig{
 			KeepAlive: proxy.ClientKeepAlive,
 		}
 		proxy.dialer = net.Dialer{
 			KeepAlive: proxy.ServerKeepAlive,
-			Timeout:   proxy.DialTimeout,
+			Timeout:   dialTimeout,
 		}
 
 		// Setup proxy proto buffer pool
@@ -125,22 +145,18 @@ func (proxy *TCPProxy) Proxy(src string, dst string) error {
 	// Start stats timer
 	proxy.startStatsTimer()
 
-	// Ensure we can dial-out
-	conn, err := proxy.dial(dst)
-	if err != nil {
-		return err
-	}
-	err = conn.Close()
-	if err != nil {
-		return err
-	}
-
 	// Start TCP listener
 	ln, err := proxy.listen(src)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+
+	// A destination may be unreachable at startup (or later). That must
+	// not stop us serving the other configured proxies: report it and keep
+	// retrying in the background until it becomes reachable.
+	proxy.serveWg.Add(1)
+	go proxy.probe(src, dst)
 
 	for {
 		// Break-out on close
@@ -198,6 +214,48 @@ func (proxy *TCPProxy) Proxy(src string, dst string) error {
 	}
 }
 
+// probe dials dst until it becomes reachable, logging every failure, so an
+// unavailable destination is reported without preventing the proxy from
+// starting. It stops once dst is reachable or the proxy is closed.
+func (proxy *TCPProxy) probe(src string, dst string) {
+	defer proxy.serveWg.Done()
+
+	interval := proxy.ProbeInterval
+	if interval < 1 {
+		interval = DefaultProbeInterval
+	}
+
+	for {
+		conn, err := proxy.dial(dst)
+		if err == nil {
+			// Destination reachable, forwarding takes over
+			conn.Close()
+			return
+		}
+
+		// Proxy closed while attempting the dial
+		if proxy.baseCtx.Err() != nil {
+			return
+		}
+
+		log.ErrorKVs(kv.Fields{
+			{K: "proxy", V: proxy.Name},
+			{K: "src", V: src},
+			{K: "dst", V: dst},
+			{K: "error", V: err},
+			{K: "msg", V: "destination unreachable, retrying in " + interval.String()},
+		}...)
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-proxy.baseCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 // serve is the main proxy routine that manages serving data between conns
 func (proxy *TCPProxy) serve(sConn net.Conn, dst string) {
 	defer func() {
@@ -206,16 +264,19 @@ func (proxy *TCPProxy) serve(sConn net.Conn, dst string) {
 		proxy.serveWg.Done()
 	}()
 
-	// Note: closing is handled by each of the
-	//       copyConn goroutines below. this allows
+	// Note: once the dial succeeds, closing is handled by
+	//       each of the copyConn goroutines below. this allows
 	//       writes to finish if we have buffered
 	//       but read has closed
 
 	// Dial-out to destination address
 	dConn, err := proxy.dial(dst)
 	if err != nil {
+		// No copy goroutines started, so close the client conn here
+		sConn.Close()
 		log.ErrorKVs(kv.Fields{
 			{K: "proxy", V: proxy.Name},
+			{K: "dst", V: dst},
 			{K: "error", V: err},
 			{K: "msg", V: "dial error"},
 		}...)
@@ -271,6 +332,9 @@ func (proxy *TCPProxy) serve(sConn net.Conn, dst string) {
 		// Finally write proxy header
 		_, err := dTCPConn.Write(hdr)
 		if err != nil {
+			// No copy goroutines started, so close both conns here
+			dTCPConn.Close()
+			sTCPConn.Close()
 			log.ErrorKVs(kv.Fields{
 				{K: "proxy", V: proxy.Name},
 				{K: "error", V: err},
