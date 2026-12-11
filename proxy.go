@@ -27,6 +27,10 @@ const DefaultProbeInterval = time.Minute
 // SYN retry timeout.
 const defaultDialTimeout = 10 * time.Second
 
+// headerWriteTimeout bounds the proxy protocol header write to a destination
+// that accepted the connection but stopped reading.
+const headerWriteTimeout = 10 * time.Second
+
 type TCPProxy struct {
 	// Name is the name of this proxy server, used when
 	// logging via the supplied logger
@@ -79,12 +83,9 @@ type TCPProxy struct {
 	// 流量统计字段
 	bytesIn  uint64 // 入站流量统计(字节)
 	bytesOut uint64 // 出站流量统计(字节)
-	
+
 	// 统计锁
 	statsMutex sync.RWMutex
-	
-	// 统计定时器
-	statsTimer *time.Timer
 }
 
 func (proxy *TCPProxy) init() {
@@ -117,6 +118,9 @@ func (proxy *TCPProxy) init() {
 
 		// Setup proxy base context
 		proxy.baseCtx, proxy.cancel = context.WithCancel(context.Background())
+
+		// Start the stats timer once per proxy
+		proxy.startStatsTimer()
 	})
 }
 
@@ -130,7 +134,8 @@ func (proxy *TCPProxy) listen(src string) (net.Listener, error) {
 	return proxy.lnCfg.Listen(proxy.baseCtx, "tcp", src)
 }
 
-// Close closes the TCPProxy, waiting for all serve routines to finish
+// Close closes the TCPProxy, releasing its listeners and waiting for all
+// serve and probe routines to finish
 func (proxy *TCPProxy) Close() {
 	proxy.cancel()
 	proxy.serveWg.Wait()
@@ -142,8 +147,9 @@ func (proxy *TCPProxy) Proxy(src string, dst string) error {
 	// Ensure initialized
 	proxy.init()
 
-	// Start stats timer
-	proxy.startStatsTimer()
+	// Track this accept loop so Close waits for the listener to close
+	proxy.serveWg.Add(1)
+	defer proxy.serveWg.Done()
 
 	// Start TCP listener
 	ln, err := proxy.listen(src)
@@ -151,6 +157,17 @@ func (proxy *TCPProxy) Proxy(src string, dst string) error {
 		return err
 	}
 	defer ln.Close()
+
+	// Unblock Accept on proxy close, releasing the listener
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-proxy.baseCtx.Done():
+			ln.Close()
+		case <-done:
+		}
+	}()
 
 	// A destination may be unreachable at startup (or later). That must
 	// not stop us serving the other configured proxies: report it and keep
@@ -186,17 +203,20 @@ func (proxy *TCPProxy) Proxy(src string, dst string) error {
 					continue inner
 				}
 
-				if errors.Is(err, io.EOF) {
-					// EOF is NOT an error
-					err = nil
-				} else {
-					// Log all other errors
-					log.ErrorKVs(kv.Fields{
-						{K: "proxy", V: proxy.Name},
-						{K: "error", V: err},
-						{K: "msg", V: "accept error"},
-					}...)
+				// Listener closed on proxy close, NOT an error
+				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+					if proxy.baseCtx.Err() != nil {
+						return ErrProxyClosed
+					}
+					return nil
 				}
+
+				// Log all other errors
+				log.ErrorKVs(kv.Fields{
+					{K: "proxy", V: proxy.Name},
+					{K: "error", V: err},
+					{K: "msg", V: "accept error"},
+				}...)
 
 				return err
 			}
@@ -329,8 +349,11 @@ func (proxy *TCPProxy) serve(sConn net.Conn, dst string) {
 		hdr = append(hdr, dstPort...)
 		hdr = append(hdr, '\r', '\n')
 
-		// Finally write proxy header
+		// Finally write proxy header, bounded so a stalled destination
+		// cannot block serve indefinitely. Clear it for the copy loop.
+		dTCPConn.SetWriteDeadline(time.Now().Add(headerWriteTimeout))
 		_, err := dTCPConn.Write(hdr)
+		dTCPConn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			// No copy goroutines started, so close both conns here
 			dTCPConn.Close()
@@ -348,9 +371,10 @@ func (proxy *TCPProxy) serve(sConn net.Conn, dst string) {
 	errIn := make(chan error, 1)
 	errOut := make(chan error, 1)
 
-	// Prepare the timeout-setting functions
+	// Prepare the timeout-setting functions, each bounding reads from the
+	// source conn of its copy direction
 	clientTimeout := timeoutFunc(proxy.ClientTimeout, sTCPConn.SetReadDeadline)
-	serverTimeout := timeoutFunc(proxy.ServerTimeout, sTCPConn.SetWriteDeadline)
+	serverTimeout := timeoutFunc(proxy.ServerTimeout, dTCPConn.SetReadDeadline)
 
 	// Start handling proxying
 	go copyConn(dTCPConn, sTCPConn, errIn, clientTimeout, proxy, true)
@@ -407,7 +431,7 @@ func copyConn(dst *net.TCPConn, src *net.TCPConn, errChan chan error, setTimeout
 			} else {
 				proxy.addBytesOut(n)
 			}
-			
+
 			// EOF / conn close -- no error
 			break
 		}
@@ -501,16 +525,14 @@ func formatBytes(bytes uint64) string {
 
 // startStatsTimer 启动统计定时器
 func (proxy *TCPProxy) startStatsTimer() {
-	proxy.statsTimer = time.NewTimer(time.Minute)
+	timer := time.NewTimer(time.Minute)
 	go func() {
 		for {
 			select {
 			case <-proxy.baseCtx.Done():
-				if proxy.statsTimer != nil {
-					proxy.statsTimer.Stop()
-				}
+				timer.Stop()
 				return
-			case <-proxy.statsTimer.C:
+			case <-timer.C:
 				bytesIn, bytesOut, conns := proxy.getStats()
 				log.InfoKVs(kv.Fields{
 					{K: "proxy", V: proxy.Name},
@@ -519,7 +541,7 @@ func (proxy *TCPProxy) startStatsTimer() {
 					{K: "active_connections", V: conns},
 					{K: "msg", V: "stats"},
 				}...)
-				proxy.statsTimer.Reset(time.Minute)
+				timer.Reset(time.Minute)
 			}
 		}
 	}()

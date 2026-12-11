@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -120,7 +121,7 @@ func main() {
 			// Start proxying!
 			go func() {
 				err := proxy.Proxy(split[0], split[1])
-				if err != nil && err != tcpee.ErrProxyClosed {
+				if err != nil && !errors.Is(err, tcpee.ErrProxyClosed) {
 					closeAll(running)
 					log.Fatal(err)
 				}
