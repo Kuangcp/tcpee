@@ -1,1 +1,6 @@
 tcpee
+*.conf
+
+.cursorindexingignore
+.idea/
+.specstory/
