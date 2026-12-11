@@ -1,3 +1,7 @@
 #!/bin/sh
+set -e
 
-CGO_ENABLED=0 go build -trimpath -v -tags 'netgo osusergo static_build kvformat' -ldflags '-s -w -extldflags "-static"' -gcflags '-l=4 -lbudget=1000' -o tcpee ./cmd/tcpee
+CGO_ENABLED=0 go build -mod=vendor -trimpath \
+    -tags 'netgo osusergo static_build kvformat' \
+    -ldflags '-s -w' \
+    -o tcpee ./cmd/tcpee
