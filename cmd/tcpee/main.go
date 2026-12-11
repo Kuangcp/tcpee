@@ -17,7 +17,7 @@ import (
 
 // usage prints usage string and exits with code.
 func usage(code int) {
-	fmt.Printf("Usage: %s [-c|--config $file]\n", os.Args[0])
+	fmt.Printf("Usage: %s [$file]\n       %s -c|--config $file\n", os.Args[0], os.Args[0])
 	os.Exit(code)
 }
 
@@ -47,7 +47,11 @@ func main() {
 			}
 			configFile = os.Args[2]
 		default:
-			usage(1)
+			// Bare config path: `tcpee home.conf`
+			if len(os.Args) != 2 || strings.HasPrefix(os.Args[1], "-") {
+				usage(1)
+			}
+			configFile = os.Args[1]
 		}
 	}
 
